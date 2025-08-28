@@ -4,10 +4,11 @@
 #include <LiquidCrystal_I2C.h>
 #include <Preferences.h>
 #include <math.h>
+#include <time.h>
 
 // WiFi credentials
-const char* ssid = "R A G N A R  ®️";
-const char* password = "12345678";
+const char* ssid = "Selva family "; //R A G N A R  ®️
+const char* password = "Selva2009"; //12345678
 
 // Sensor setup
 const int SENSOR_PIN = 4;
@@ -16,30 +17,67 @@ volatile uint16_t pulseCount = 0;
 unsigned long lastMillis = 0;
 const long interval = 1000;
 
-// Measurements
-float flowRate = 0.0;
-float totalLiters = 0.0;
-int totalUnits = 0;
-float velocity = 0.0;
-float pressureBar = 0.0;
-
 // Pipe properties
-const float pipeDiameter = 0.0127;  // meters
-const float pipeArea = 3.1416 * pow(pipeDiameter / 2, 2);  // m^2
+const float pipeDiameter = 0.0127;
+const float pipeArea = 3.1416 * pow(pipeDiameter / 2, 2);
 
 // Relay pin
 #define RELAY_PIN 5
 
-// LCD setup
+// LCD
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 
+// Web + EEPROM
 WebServer server(80);
 Preferences preferences;
 
+// LCD switching
+unsigned long lastDisplaySwitch = 0;
+int displayScreen = 0;
+const int displayInterval = 3000;
+
+// Monthly reset timing
+const unsigned long thirtyDaysInSeconds = 30UL * 24UL * 60UL * 60UL; // 30 days in seconds
+
+// Struct to hold persistent water data
+struct WaterData {
+  float totalLiters;         // Total usage since meter installation (never auto-reset)
+  float monthlyLiters;       // Usage within current month (resets every 30 days)
+  float dailyLiters;         // Usage within current day
+  int totalUnits;            // Monthly units (monthlyLiters / 1000)
+  int lastRecordedDay;
+  unsigned long lastMonthlyReset;
+};
+
+WaterData waterData;
+
+// ISR for pulse counting
 void IRAM_ATTR pulseCounter() {
   pulseCount++;
 }
 
+// Save all water data to Preferences
+void saveWaterData() {
+  preferences.putBytes("waterData", &waterData, sizeof(waterData));
+}
+
+// Load water data from Preferences
+void loadWaterData() {
+  size_t len = preferences.getBytesLength("waterData");
+  if (len == sizeof(waterData)) {
+    preferences.getBytes("waterData", &waterData, sizeof(waterData));
+  } else {
+    // Initialize default values if no valid data found
+    waterData.totalLiters = 0.0;
+    waterData.monthlyLiters = 0.0;
+    waterData.dailyLiters = 0.0;
+    waterData.totalUnits = 0;
+    waterData.lastRecordedDay = -1;
+    waterData.lastMonthlyReset = 0;
+  }
+}
+
+// Web interface
 void handleRoot() {
   server.send(200, "text/html", R"rawliteral(
     <!DOCTYPE html>
@@ -89,8 +127,10 @@ void handleRoot() {
             .then(data => {
               document.getElementById('flow').textContent = data.flowRate.toFixed(2);
               document.getElementById('total').textContent = data.totalLiters.toFixed(3);
+              document.getElementById('monthly').textContent = data.monthlyLiters.toFixed(3);
               document.getElementById('units').textContent = data.totalUnits;
               document.getElementById('pressure').textContent = data.pressureBar.toFixed(3);
+              document.getElementById('daily').textContent = data.dailyLiters.toFixed(3);
             });
         }
 
@@ -120,14 +160,20 @@ void handleRoot() {
         <div class="label"><span class="icon material-icons">water_drop</span>Flow Rate</div>
         <div class="reading"><span id="flow">0.00</span> <span style="font-size:0.5em;">L/min</span></div>
 
-        <div class="label"><span class="icon material-icons">opacity</span>Total Volume</div>
+        <div class="label"><span class="icon material-icons">opacity</span>Total Volume (Since Installation)</div>
         <div class="reading"><span id="total">0.000</span> <span style="font-size:0.5em;">L</span></div>
+
+        <div class="label"><span class="icon material-icons">calendar_view_month</span>Monthly Volume</div>
+        <div class="reading"><span id="monthly">0.000</span> <span style="font-size:0.5em;">L</span></div>
 
         <div class="label"><span class="icon material-icons">countertops</span>Monthly Units</div>
         <div class="reading"><span id="units">0</span> <span style="font-size:0.5em;">unit(s)</span></div>
 
         <div class="label"><span class="icon material-icons">speed</span>Pressure</div>
         <div class="reading"><span id="pressure">0.000</span> <span style="font-size:0.5em;">bar</span></div>
+
+        <div class="label"><span class="icon material-icons">calendar_today</span>Daily Volume</div>
+        <div class="reading"><span id="daily">0.000</span> <span style="font-size:0.5em;">L</span></div>
 
         <div class="footer">
           ESP32 • YF-S201 <br>
@@ -142,30 +188,48 @@ void handleRoot() {
 }
 
 void handleData() {
-  totalUnits = totalLiters / 1000;
+  // Calculate flow and pressure for current interval
+  float flowRateLocal = (pulseCount / calibrationFactor);
+  float flowRateM3ps = flowRateLocal / 1000.0 / 60.0;
+  float velocity = flowRateM3ps / pipeArea;
+  float rho = 997.0;
+  float pressurePa = 0.5 * rho * velocity * velocity;
+  float pressureBarLocal = pressurePa / 100000.0;
+
+  // Build JSON response with new monthlyLiters included
   String json = "{";
-  json += "\"flowRate\":" + String(flowRate, 2) + ",";
-  json += "\"totalLiters\":" + String(totalLiters, 3) + ",";
-  json += "\"totalUnits\":" + String(totalUnits) + ",";
-  json += "\"pressureBar\":" + String(pressureBar, 3);
+  json += "\"flowRate\":" + String(flowRateLocal, 2) + ",";
+  json += "\"totalLiters\":" + String(waterData.totalLiters, 3) + ",";
+  json += "\"monthlyLiters\":" + String(waterData.monthlyLiters, 3) + ",";
+  json += "\"totalUnits\":" + String(waterData.totalUnits) + ",";
+  json += "\"pressureBar\":" + String(pressureBarLocal, 3) + ",";
+  json += "\"dailyLiters\":" + String(waterData.dailyLiters, 3);
   json += "}";
   server.send(200, "application/json", json);
 }
 
 void handleReset() {
-  totalLiters = 0;
-  totalUnits = 0;
-  preferences.putInt("units", 0);
+  // Reset only monthly usage and related counters
+  waterData.monthlyLiters = 0;
+  waterData.dailyLiters = 0;
+  waterData.totalUnits = 0;
+
+  // Keep totalLiters untouched as it is cumulative since installation
+
+  waterData.lastMonthlyReset = 0;
+  waterData.lastRecordedDay = -1;
+
+  saveWaterData();
   server.send(200, "text/plain", "Monthly usage reset.");
 }
 
 void handleRelayOn() {
-  digitalWrite(RELAY_PIN, LOW);  // Relay ON (active-low)
+  digitalWrite(RELAY_PIN, LOW);
   server.send(200, "text/plain", "Relay turned ON");
 }
 
 void handleRelayOff() {
-  digitalWrite(RELAY_PIN, HIGH); // Relay OFF
+  digitalWrite(RELAY_PIN, HIGH);
   server.send(200, "text/plain", "Relay turned OFF");
 }
 
@@ -173,7 +237,7 @@ void setup() {
   Serial.begin(115200);
 
   pinMode(RELAY_PIN, OUTPUT);
-  digitalWrite(RELAY_PIN, HIGH);  // OFF at start
+  digitalWrite(RELAY_PIN, HIGH);
 
   WiFi.begin(ssid, password);
   Serial.print("Connecting to WiFi");
@@ -183,19 +247,34 @@ void setup() {
   }
   Serial.println("\nConnected! IP: " + WiFi.localIP().toString());
 
+  // Time (NTP)
+  configTime(19800, 0, "pool.ntp.org", "time.nist.gov");  // GMT+5:30
+  struct tm timeinfo;
+  while (!getLocalTime(&timeinfo)) {
+    Serial.println("Waiting for NTP time...");
+    delay(1000);
+  }
+
+  // LCD
   lcd.init();
   lcd.backlight();
   lcd.setCursor(0, 0);
   lcd.print(" Water Monitor");
 
+  // Pulse + memory
   pinMode(SENSOR_PIN, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), pulseCounter, FALLING);
   lastMillis = millis();
 
   preferences.begin("water-data", false);
-  totalUnits = preferences.getInt("units", 0);
-  totalLiters = totalUnits * 1000.0;
+  loadWaterData();
 
+  if (waterData.lastRecordedDay == -1) {
+    waterData.lastRecordedDay = timeinfo.tm_mday;
+  }
+  saveWaterData();
+
+  // Web
   server.on("/", handleRoot);
   server.on("/data", handleData);
   server.on("/reset", handleReset);
@@ -208,35 +287,104 @@ void loop() {
   server.handleClient();
   unsigned long currentMillis = millis();
 
+  // Every 1 second
   if (currentMillis - lastMillis >= interval) {
     detachInterrupt(SENSOR_PIN);
 
-    flowRate = (pulseCount / calibrationFactor);          // L/min
-    totalLiters += (flowRate / 60.0);                     // L added per second
-    totalUnits = totalLiters / 1000;
+    float flowRate = (pulseCount / calibrationFactor);
+    float incrementLiters = (flowRate / 60.0);
 
-    float flowRateM3ps = flowRate / 1000.0 / 60.0;
-    velocity = flowRateM3ps / pipeArea;
+    // Accumulate total usage since installation (never reset in code)
+    waterData.totalLiters += incrementLiters;
 
-    float rho = 997.0;
-    float pressurePa = 0.5 * rho * velocity * velocity;
-    pressureBar = pressurePa / 100000.0;
+    // Accumulate monthly usage (resets every 30 days)
+    waterData.monthlyLiters += incrementLiters;
 
-    preferences.putInt("units", totalUnits);
+    // Accumulate daily usage (resets daily)
+    waterData.dailyLiters += incrementLiters;
 
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print("Flow:");
-    lcd.print(flowRate, 1);
-    lcd.print("L/m");
+    // Calculate monthly units (per 1000 L)
+    waterData.totalUnits = static_cast<int>(waterData.monthlyLiters / 1000);
 
-    lcd.setCursor(0, 1);
-    lcd.print("P:");
-    lcd.print(pressureBar, 2);
-    lcd.print(" bar");
+    // Update time for resets
+    struct tm timeinfo;
+    time_t now;
+    if (getLocalTime(&timeinfo)) {
+      now = mktime(&timeinfo);
+
+      // Daily reset at day change
+      if (timeinfo.tm_mday != waterData.lastRecordedDay) {
+        waterData.dailyLiters = 0;
+        waterData.lastRecordedDay = timeinfo.tm_mday;
+      }
+
+      // Monthly reset every 30 days
+      if (waterData.lastMonthlyReset == 0) {
+        waterData.lastMonthlyReset = now;
+      } else if ((now - waterData.lastMonthlyReset) >= thirtyDaysInSeconds) {
+        waterData.monthlyLiters = 0;
+        waterData.totalUnits = 0;
+        waterData.dailyLiters = 0; // Optional: also reset daily on monthly reset
+        waterData.lastMonthlyReset = now;
+      }
+    }
+
+    saveWaterData();
 
     pulseCount = 0;
     lastMillis = currentMillis;
     attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), pulseCounter, FALLING);
+  }
+
+  // LCD screen switch every 3 seconds
+  // Added total units (cumulative) display as screen 0
+  int totalUnitsCumulative = static_cast<int>(waterData.totalLiters / 1000);
+  int totalUnitsMonthly = waterData.totalUnits;
+
+  if (millis() - lastDisplaySwitch >= displayInterval) {
+    lcd.clear();
+    if (displayScreen == 0) {
+      // Total usage units (cumulative)
+      lcd.setCursor(0, 0);
+      lcd.print("Total Units:");
+      lcd.setCursor(0, 1);
+      char buf[17];
+      sprintf(buf, "%08d units", totalUnitsCumulative);
+      lcd.print(buf);
+    } else if (displayScreen == 1) {
+      // Monthly usage units
+      lcd.setCursor(0, 0);
+      lcd.print("Monthly Units:");
+      lcd.setCursor(0, 1);
+      char buf[17];
+      sprintf(buf, "%08d units", totalUnitsMonthly);
+      lcd.print(buf);
+    } else if (displayScreen == 2) {
+      // Flow & Pressure
+      float flowRateDisp = (pulseCount / calibrationFactor);
+      float flowRateM3ps = flowRateDisp / 1000.0 / 60.0;
+      float velocity = flowRateM3ps / pipeArea;
+      float rho = 997.0;
+      float pressurePa = 0.5 * rho * velocity * velocity;
+      float pressureBar = pressurePa / 100000.0;
+
+      lcd.setCursor(0, 0);
+      lcd.print("Flow:");
+      lcd.print(flowRateDisp, 1);
+      lcd.print("L/m  ");
+      lcd.setCursor(0, 1);
+      lcd.print("P:");
+      lcd.print(pressureBar, 2);
+      lcd.print(" bar ");
+    } else if (displayScreen == 3) {
+      // Daily usage
+      lcd.setCursor(0, 0);
+      lcd.print("Today:");
+      lcd.print(waterData.dailyLiters, 1);
+      lcd.print(" L    ");
+    }
+
+    displayScreen = (displayScreen + 1) % 4;
+    lastDisplaySwitch = millis();
   }
 }
