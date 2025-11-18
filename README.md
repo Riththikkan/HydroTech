@@ -56,7 +56,7 @@ It exposes a modern mobile‑friendly web interface, logs cumulative monthly usa
 
 ---
 
-### 🔒 ESP32 ↔️ Relay Module
+### 🔒 ESP32 ↔️ Servo motor
 | ESP32 Pin | Relay Pin | Description         |
 |-----------|-----------|---------------------|
 | 5V        | Vcc       | Power supply        |
@@ -85,13 +85,13 @@ It exposes a modern mobile‑friendly web interface, logs cumulative monthly usa
    * `LiquidCrystal_I2C` by Frank de Brabander (or compatible)
    * `Preferences` *(bundled)*
 
-3. **Open `main.ino`** and edit:
+3. **Open main.ino** and edit:
 
-   ```cpp
+   cpp
    const char* ssid     = "YOUR_WIFI_NAME";
    const char* password = "YOUR_WIFI_PASSWORD";
-   float calibrationFactor = 7.5;   // Pulses per litre (adjust!)
-   ```
+ 
+
 
 4. **Build & flash**
    Compile for the *ESP32 Dev Module* target and upload via USB.
